@@ -1915,6 +1915,13 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     aud_sent = 0;
     sps_pps_sent = 0;
 
+    /* Force an AUD at the start of every access unit: MSE transmuxers
+       (video.js / mux.js) need AUDs to delimit frames or they produce
+       no output. */
+    if (ngx_rtmp_hls_append_aud(s, &out) == NGX_OK) {
+        aud_sent = 1;
+    }
+
     while (in) {
         if (ngx_rtmp_hls_copy(s, &rlen, &p, nal_bytes, &in) != NGX_OK) {
             return NGX_OK;
