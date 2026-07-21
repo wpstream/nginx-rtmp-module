@@ -77,6 +77,7 @@ typedef struct {
 
     ngx_buf_t                          *aframe;
     uint64_t                            aframe_pts;
+    uint64_t                            latest_audio;
 
     ngx_rtmp_hls_variant_t             *var;
 } ngx_rtmp_hls_ctx_t;
@@ -1729,6 +1730,7 @@ ngx_rtmp_hls_audio(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
 
     size = h->mlen - 2 + 7;
     pts = (uint64_t) h->timestamp * 90;
+    ctx->latest_audio = pts;
 
     if (b->start + size > b->end) {
         ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
@@ -2025,6 +2027,8 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
 
     b = ctx->aframe;
     boundary = frame.key && (codec_ctx->aac_header == NULL || !ctx->opened ||
+                             ctx->latest_audio == 0 ||
+                             frame.dts >= ctx->latest_audio + (uint64_t) hacf->fraglen * 90 ||
                              (b && b->last > b->pos));
 
     ngx_rtmp_hls_update_fragment(s, frame.dts, boundary, 1);
