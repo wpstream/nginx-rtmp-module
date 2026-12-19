@@ -1969,8 +1969,13 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
 
         switch (nal_type) {
             case 1:
-                sps_pps_sent = 0;
-                break;
+                if (ftype != 1) {
+                    sps_pps_sent = 0;
+                    break;
+                }
+                /* keyframe without IDR slices (open GOP, recovery point):
+                   in-band SPS/PPS were dropped above, so add them here too */
+                /* fall through */
             case 5:
                 if (sps_pps_sent) {
                     break;
