@@ -48,6 +48,34 @@ typedef struct {
 } ngx_rtmp_hls_variant_t;
 
 
+#define NGX_RTMP_HLS_MAX_SPS            32
+#define NGX_RTMP_HLS_MAX_PPS            256
+#define NGX_RTMP_HLS_MAX_PS_SIZE        1024
+
+
+/* H264 parameter set (SPS or PPS) */
+typedef struct {
+    u_char                             *data;
+    uint16_t                            len;
+    uint16_t                            size;
+    ngx_uint_t                          sps_id;   /* PPS only */
+    ngx_uint_t                          epoch;    /* last written in */
+} ngx_rtmp_hls_ps_t;
+
+
+/* current parameter sets of a stream, by id */
+typedef struct {
+    ngx_rtmp_hls_ps_t                   sps[NGX_RTMP_HLS_MAX_SPS];
+    ngx_rtmp_hls_ps_t                   pps[NGX_RTMP_HLS_MAX_PPS];
+    ngx_uint_t                          epoch;    /* changes at keyframes */
+    ngx_str_t                           header;   /* last AVC header loaded */
+    size_t                              header_size;
+    unsigned                            loaded:1;
+    unsigned                            inband:1; /* differs from header */
+    unsigned                            unwritten:1;
+} ngx_rtmp_hls_ps_ctx_t;
+
+
 typedef struct {
     unsigned                            opened:1;
 
@@ -80,6 +108,8 @@ typedef struct {
     uint64_t                            latest_audio;
 
     ngx_rtmp_hls_variant_t             *var;
+
+    ngx_rtmp_hls_ps_ctx_t              *ps;
 } ngx_rtmp_hls_ctx_t;
 
 
@@ -792,6 +822,448 @@ ngx_rtmp_hls_append_sps_pps(ngx_rtmp_session_t *s, ngx_buf_t *out)
 }
 
 
+/*
+ * In-band parameter sets
+ *
+ * Some encoders send new SPS/PPS inside the video data, with changing ids or
+ * changing content, and never update the AVC sequence header.  The current
+ * sets are kept by id.  Once an in-band set differs from the sequence header,
+ * every keyframe is written with the sets its slices refer to, and any other
+ * set is written ahead of the first frame which needs it, so that decoding can
+ * start at every keyframe.  Superseded sets are never written.
+ */
+
+static ngx_int_t
+ngx_rtmp_hls_read_ue(u_char **p, u_char *last, ngx_uint_t *bit, ngx_uint_t *v)
+{
+    ngx_uint_t  n, zeros, b;
+
+    zeros = 0;
+    *v = 0;
+
+    for (n = 0; /* void */ ; n++) {
+        if (*p == last) {
+            return NGX_ERROR;
+        }
+
+        b = (**p >> (7 - *bit)) & 1;
+
+        if (++*bit == 8) {
+            *bit = 0;
+            ++*p;
+        }
+
+        if (n == zeros) {
+            if (b == 0) {
+                if (++zeros > 16) {
+                    return NGX_ERROR;
+                }
+                continue;
+            }
+        }
+
+        *v = (*v << 1) | b;
+
+        if (n == 2 * zeros) {
+            --*v;
+            return NGX_OK;
+        }
+    }
+}
+
+
+/* read n Exp-Golomb values which follow skip bytes of a NAL unit */
+
+static ngx_int_t
+ngx_rtmp_hls_read_nal_ues(u_char *data, size_t len, size_t skip,
+    ngx_uint_t *v, ngx_uint_t n)
+{
+    u_char      *p, buf[16];
+    size_t       i, size, zeros;
+    ngx_uint_t   bit;
+
+    /* remove emulation prevention bytes */
+
+    size = 0;
+    zeros = 0;
+
+    for (i = 0; i < len && size < sizeof(buf); i++) {
+        if (zeros >= 2 && data[i] == 3) {
+            zeros = 0;
+            continue;
+        }
+
+        zeros = data[i] ? 0 : zeros + 1;
+        buf[size++] = data[i];
+    }
+
+    if (size <= skip) {
+        return NGX_ERROR;
+    }
+
+    p = buf + skip;
+    bit = 0;
+
+    while (n--) {
+        if (ngx_rtmp_hls_read_ue(&p, buf + size, &bit, v++) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/* store SPS or PPS; returns NGX_OK if it is new, NGX_DECLINED if known */
+
+static ngx_int_t
+ngx_rtmp_hls_store_ps(ngx_rtmp_session_t *s, ngx_rtmp_hls_ps_ctx_t *psc,
+    u_char *data, size_t len)
+{
+    size_t              size;
+    ngx_uint_t          n, sps, id[2];
+    ngx_rtmp_hls_ps_t  *ps;
+
+    if (len == 0 || len > NGX_RTMP_HLS_MAX_PS_SIZE) {
+        return NGX_ERROR;
+    }
+
+    sps = ((data[0] & 0x1f) == 7);
+
+    if (sps) {
+        /* NAL header, profile, compatibility, level */
+        if (ngx_rtmp_hls_read_nal_ues(data, len, 4, id, 1) != NGX_OK
+            || id[0] >= NGX_RTMP_HLS_MAX_SPS)
+        {
+            return NGX_ERROR;
+        }
+
+        id[1] = 0;
+        ps = &psc->sps[id[0]];
+
+    } else {
+        if (ngx_rtmp_hls_read_nal_ues(data, len, 1, id, 2) != NGX_OK
+            || id[0] >= NGX_RTMP_HLS_MAX_PPS
+            || id[1] >= NGX_RTMP_HLS_MAX_SPS)
+        {
+            return NGX_ERROR;
+        }
+
+        ps = &psc->pps[id[0]];
+    }
+
+    if (ps->len == len && ngx_memcmp(ps->data, data, len) == 0) {
+        return NGX_DECLINED;
+    }
+
+    if (ps->size < len) {
+        size = len <= 64 ? 64 : len <= 256 ? 256 : NGX_RTMP_HLS_MAX_PS_SIZE;
+
+        ps->len = 0;
+        ps->size = 0;
+
+        ps->data = ngx_pnalloc(s->connection->pool, size);
+        if (ps->data == NULL) {
+            return NGX_ERROR;
+        }
+
+        ps->size = size;
+    }
+
+    ngx_memcpy(ps->data, data, len);
+    ps->len = len;
+    ps->sps_id = id[1];
+    ps->epoch = 0;
+
+    if (sps) {
+        /* a decoder may drop dependent PPS when SPS changes */
+        for (n = 0; n < NGX_RTMP_HLS_MAX_PPS; n++) {
+            if (psc->pps[n].sps_id == id[0]) {
+                psc->pps[n].epoch = 0;
+            }
+        }
+    }
+
+    ngx_log_debug3(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                   "hls: new %s id=%ui len=%uz",
+                   sps ? "SPS" : "PPS", id[0], len);
+
+    return NGX_OK;
+}
+
+
+/* load parameter sets from the AVC sequence header, if it has changed */
+
+static ngx_int_t
+ngx_rtmp_hls_load_ps_header(ngx_rtmp_session_t *s, ngx_rtmp_hls_ps_ctx_t *psc)
+{
+    u_char                *p, *last;
+    size_t                 len, size;
+    ngx_uint_t             n, nnals;
+    ngx_chain_t           *cl;
+    ngx_rtmp_codec_ctx_t  *codec_ctx;
+
+    codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+
+    len = 0;
+    for (cl = codec_ctx->avc_header; cl; cl = cl->next) {
+        len += cl->buf->last - cl->buf->pos;
+    }
+
+    size = 0;
+
+    if (len == psc->header.len) {
+        for (cl = codec_ctx->avc_header; cl; cl = cl->next) {
+            n = cl->buf->last - cl->buf->pos;
+            if (ngx_memcmp(psc->header.data + size, cl->buf->pos, n) != 0) {
+                break;
+            }
+            size += n;
+        }
+
+        if (cl == NULL) {
+            /* sent again: must not replace newer in-band sets */
+            return NGX_OK;
+        }
+    }
+
+    if (psc->header_size < len) {
+        psc->header.len = 0;
+        psc->header_size = 0;
+
+        size = ngx_max(len, 512);
+
+        psc->header.data = ngx_pnalloc(s->connection->pool, size);
+        if (psc->header.data == NULL) {
+            return NGX_ERROR;
+        }
+
+        psc->header_size = size;
+    }
+
+    p = psc->header.data;
+    for (cl = codec_ctx->avc_header; cl; cl = cl->next) {
+        p = ngx_cpymem(p, cl->buf->pos, cl->buf->last - cl->buf->pos);
+    }
+
+    psc->header.len = len;
+
+    /* see ngx_rtmp_hls_append_sps_pps() for the layout */
+
+    p = psc->header.data;
+    last = p + len;
+
+    if (len < 11) {
+        return NGX_OK;
+    }
+
+    p += 10;
+
+    for (n = 0; n < 2; n++) {
+        if (p == last) {
+            return NGX_OK;
+        }
+
+        nnals = *p++;
+        if (n == 0) {
+            nnals &= 0x1f;
+        }
+
+        for ( /* void */ ; nnals; nnals--) {
+            if (last - p < 2) {
+                return NGX_OK;
+            }
+
+            len = (p[0] << 8) | p[1];
+            p += 2;
+
+            if ((size_t) (last - p) < len) {
+                return NGX_OK;
+            }
+
+            (void) ngx_rtmp_hls_store_ps(s, psc, p, len);
+            p += len;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_rtmp_hls_append_ps(ngx_rtmp_session_t *s, ngx_rtmp_hls_ps_ctx_t *psc,
+    ngx_rtmp_hls_ps_t *ps, ngx_buf_t *out)
+{
+    if (ps->epoch == psc->epoch) {
+        return NGX_OK;
+    }
+
+    if (ps->len == 0 || out->end - out->last < ps->len + 4) {
+        return NGX_ERROR;
+    }
+
+    *out->last++ = 0;
+    *out->last++ = 0;
+    *out->last++ = 0;
+    *out->last++ = 1;
+
+    out->last = ngx_cpymem(out->last, ps->data, ps->len);
+    ps->epoch = psc->epoch;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Take new parameter sets from the access unit and append those which its
+ * slices need.  Returns NGX_DECLINED if there is nothing beyond the sequence
+ * header, and nothing is appended then.
+ */
+
+static ngx_int_t
+ngx_rtmp_hls_append_inband_ps(ngx_rtmp_session_t *s, ngx_buf_t *out,
+    ngx_uint_t key, u_char *p, ngx_chain_t *in)
+{
+    size_t                  n;
+    u_char                  type, buf[NGX_RTMP_HLS_MAX_PS_SIZE];
+    uint32_t                len, rlen;
+    uint32_t                used[NGX_RTMP_HLS_MAX_PPS / 32];
+    ngx_int_t               rc;
+    ngx_uint_t              i, nal_bytes, pass, v[3];
+    ngx_rtmp_hls_ps_t      *pps;
+    ngx_rtmp_hls_ctx_t     *ctx;
+    ngx_rtmp_codec_ctx_t   *codec_ctx;
+    ngx_rtmp_hls_ps_ctx_t  *psc;
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_hls_module);
+    codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+
+    psc = ctx->ps;
+
+    if (psc == NULL) {
+        psc = ngx_pcalloc(s->connection->pool, sizeof(ngx_rtmp_hls_ps_ctx_t));
+        if (psc == NULL) {
+            return NGX_ERROR;
+        }
+
+        psc->epoch = 1;
+        ctx->ps = psc;
+    }
+
+    if (!psc->loaded) {
+        if (ngx_rtmp_hls_load_ps_header(s, psc) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        psc->loaded = 1;
+    }
+
+    nal_bytes = codec_ctx->avc_nal_bytes;
+    ngx_memzero(used, sizeof(used));
+
+    while (in) {
+        if (ngx_rtmp_hls_copy(s, &rlen, &p, nal_bytes, &in) != NGX_OK) {
+            break;
+        }
+
+        len = 0;
+        ngx_rtmp_rmemcpy(&len, &rlen, nal_bytes);
+
+        if (len == 0) {
+            continue;
+        }
+
+        if (in == NULL) {
+            break;
+        }
+
+        type = *p & 0x1f;
+
+        switch (type) {
+
+        case 1:
+        case 2:
+        case 5:
+            n = ngx_min(len, 24);
+            break;
+
+        case 7:
+        case 8:
+            n = ngx_min(len, sizeof(buf));
+            break;
+
+        default:
+            n = 0;
+        }
+
+        if ((n && ngx_rtmp_hls_copy(s, buf, &p, n, &in) != NGX_OK)
+            || (len > n
+                && ngx_rtmp_hls_copy(s, NULL, &p, len - n, &in) != NGX_OK))
+        {
+            break;
+        }
+
+        if (type == 7 || type == 8) {
+            rc = ngx_rtmp_hls_store_ps(s, psc, buf, len);
+
+            if (rc == NGX_OK) {
+                psc->inband = 1;
+
+            } else if (rc == NGX_ERROR) {
+                ngx_log_error(NGX_LOG_WARN, s->connection->log, 0,
+                              "hls: ignored in-band %s, len=%uD",
+                              type == 7 ? "SPS" : "PPS", len);
+            }
+
+        } else if (n) {
+            /* first_mb_in_slice, slice_type, pic_parameter_set_id */
+
+            if (ngx_rtmp_hls_read_nal_ues(buf, n, 1, v, 3) == NGX_OK
+                && v[2] < NGX_RTMP_HLS_MAX_PPS)
+            {
+                used[v[2] / 32] |= (uint32_t) 1 << (v[2] % 32);
+            }
+
+            key |= (type == 5);
+        }
+    }
+
+    if (!psc->inband) {
+        return NGX_DECLINED;
+    }
+
+    if (key || psc->unwritten) {
+        psc->epoch++;
+    }
+
+    psc->unwritten = 1;
+
+    /* all SPS first */
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < NGX_RTMP_HLS_MAX_PPS; i++) {
+            if (!(used[i / 32] & ((uint32_t) 1 << (i % 32)))) {
+                continue;
+            }
+
+            pps = &psc->pps[i];
+
+            if (ngx_rtmp_hls_append_ps(s, psc, pass ? pps
+                                                    : &psc->sps[pps->sps_id],
+                                       out)
+                != NGX_OK
+                && pass)
+            {
+                ngx_log_error(NGX_LOG_WARN, s->connection->log, 0,
+                              "hls: no PPS id=%ui", i);
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
 static uint64_t
 ngx_rtmp_hls_get_fragment_id(ngx_rtmp_session_t *s, uint64_t ts)
 {
@@ -1281,6 +1753,7 @@ ngx_rtmp_hls_publish(ngx_rtmp_session_t *s, ngx_rtmp_publish_t *v)
     ngx_buf_t                      *b;
     size_t                          len;
     ngx_rtmp_hls_variant_t         *var;
+    ngx_rtmp_hls_ps_ctx_t          *ps;
     ngx_uint_t                      n;
 
     hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
@@ -1307,11 +1780,29 @@ ngx_rtmp_hls_publish(ngx_rtmp_session_t *s, ngx_rtmp_publish_t *v)
 
         f = ctx->frags;
         b = ctx->aframe;
+        ps = ctx->ps;
 
         ngx_memzero(ctx, sizeof(ngx_rtmp_hls_ctx_t));
 
         ctx->frags = f;
         ctx->aframe = b;
+        ctx->ps = ps;
+
+        if (ps) {
+            /* keep the buffers only */
+
+            for (n = 0; n < NGX_RTMP_HLS_MAX_SPS; n++) {
+                ps->sps[n].len = 0;
+            }
+
+            for (n = 0; n < NGX_RTMP_HLS_MAX_PPS; n++) {
+                ps->pps[n].len = 0;
+            }
+
+            ps->header.len = 0;
+            ps->loaded = 0;
+            ps->inband = 0;
+        }
 
         if (b) {
             b->pos = b->last = b->start;
@@ -1852,7 +2343,7 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     uint32_t                        cts;
     ngx_rtmp_mpegts_frame_t         frame;
     ngx_uint_t                      nal_bytes;
-    ngx_int_t                       aud_sent, sps_pps_sent, boundary;
+    ngx_int_t                       aud_sent, sps_pps_sent, boundary, inband;
     static u_char                   buffer[NGX_RTMP_HLS_BUFSIZE];
 
     hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
@@ -1892,6 +2383,10 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     /* proceed only with PICT */
 
     if (htype != 1) {
+        if (htype == 0 && ctx->ps) {
+            ctx->ps->loaded = 0;
+        }
+
         return NGX_OK;
     }
 
@@ -1922,6 +2417,9 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         aud_sent = 1;
     }
 
+    inband = (ngx_rtmp_hls_append_inband_ps(s, &out, ftype == 1, p, in)
+              == NGX_OK);
+
     while (in) {
         if (ngx_rtmp_hls_copy(s, &rlen, &p, nal_bytes, &in) != NGX_OK) {
             return NGX_OK;
@@ -1943,6 +2441,8 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         ngx_log_debug2(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
                        "hls: h264 NAL type=%ui, len=%uD",
                        (ngx_uint_t) nal_type, len);
+
+        /* SPS and PPS are written ahead of the slices, AUD is written above */
 
         if (nal_type >= 7 && nal_type <= 9) {
             if (ngx_rtmp_hls_copy(s, NULL, &p, len - 1, &in) != NGX_OK) {
@@ -1977,7 +2477,7 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
                    in-band SPS/PPS were dropped above, so add them here too */
                 /* fall through */
             case 5:
-                if (sps_pps_sent) {
+                if (sps_pps_sent || inband) {
                     break;
                 }
                 if (ngx_rtmp_hls_append_sps_pps(s, &out) != NGX_OK) {
@@ -2055,6 +2555,9 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     if (ngx_rtmp_mpegts_write_frame(&ctx->file, &frame, &out) != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
                       "hls: video frame failed");
+
+    } else if (ctx->ps) {
+        ctx->ps->unwritten = 0;
     }
 
     ctx->video_cc = frame.cc;
