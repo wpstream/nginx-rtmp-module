@@ -484,6 +484,46 @@ next:
 
 
 static void
+ngx_rtmp_live_refuse_publish(ngx_rtmp_session_t *s)
+{
+    ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                  "live: already publishing");
+
+    ngx_rtmp_send_status(s, "NetStream.Publish.BadName", "error",
+                         "Already publishing");
+}
+
+
+ngx_int_t
+ngx_rtmp_live_check_publish(ngx_rtmp_session_t *s, u_char *name)
+{
+    ngx_rtmp_live_ctx_t            *ctx;
+    ngx_rtmp_live_stream_t        **stream;
+    ngx_rtmp_live_app_conf_t       *lacf;
+
+    lacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_live_module);
+    if (lacf == NULL || !lacf->live || s->auto_pushed) {
+        return NGX_OK;
+    }
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_live_module);
+    if (ctx && ctx->stream) {
+        /* already joined */
+        return NGX_OK;
+    }
+
+    stream = ngx_rtmp_live_get_stream(s, name, 0);
+    if (stream == NULL || !(*stream)->publishing) {
+        return NGX_OK;
+    }
+
+    ngx_rtmp_live_refuse_publish(s);
+
+    return NGX_BUSY;
+}
+
+
+static void
 ngx_rtmp_live_join(ngx_rtmp_session_t *s, u_char *name, unsigned publisher)
 {
     ngx_rtmp_live_ctx_t            *ctx;
@@ -532,12 +572,7 @@ ngx_rtmp_live_join(ngx_rtmp_session_t *s, u_char *name, unsigned publisher)
 
     if (publisher) {
         if ((*stream)->publishing) {
-            ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                          "live: already publishing");
-
-            ngx_rtmp_send_status(s, "NetStream.Publish.BadName", "error",
-                                 "Already publishing");
-
+            ngx_rtmp_live_refuse_publish(s);
             return;
         }
 
@@ -1059,6 +1094,14 @@ ngx_rtmp_live_publish(ngx_rtmp_session_t *s, ngx_rtmp_publish_t *v)
 
     ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_live_module);
     if (ctx == NULL || !ctx->publishing) {
+        if (ctx && ctx->stream == NULL && !s->auto_pushed) {
+            /*
+             * Refused.  Other modules are set up for this session already, so
+             * it has to be closed or its data would still be written by them.
+             */
+            return NGX_ERROR;
+        }
+
         goto next;
     }
 

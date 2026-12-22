@@ -77,6 +77,13 @@ typedef struct {
 } ngx_rtmp_live_app_conf_t;
 
 
+/*
+ * Returns NGX_BUSY if another session publishes the stream already;
+ * the publisher has been told then and its session must be closed.
+ */
+ngx_int_t ngx_rtmp_live_check_publish(ngx_rtmp_session_t *s, u_char *name);
+
+
 extern ngx_module_t  ngx_rtmp_live_module;
 
 

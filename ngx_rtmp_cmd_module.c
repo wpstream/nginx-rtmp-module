@@ -7,6 +7,7 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include "ngx_rtmp_cmd_module.h"
+#include "ngx_rtmp_live_module.h"
 #include "ngx_rtmp_streams.h"
 
 
@@ -505,6 +506,15 @@ ngx_rtmp_cmd_publish_init(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     ngx_log_error(NGX_LOG_INFO, s->connection->log, 0,
                   "publish: name='%s' args='%s' type=%s silent=%d",
                   v.name, v.args, v.type, v.silent);
+
+    /*
+     * Refuse a second publisher before any module sees it: relay, exec, hls and
+     * others handle publish ahead of the live module.
+     */
+
+    if (ngx_rtmp_live_check_publish(s, v.name) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     return ngx_rtmp_publish(s, &v);
 }
